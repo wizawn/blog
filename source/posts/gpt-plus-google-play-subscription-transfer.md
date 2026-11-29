@@ -2,6 +2,7 @@
 title: "付款人和开通账号各走各的：复盘 ChatGPT Plus 在 Google Play 与 RevenueCat 间的订阅转移链路"
 description: "剖析 ChatGPT Android 客户端通过 RevenueCat 中间层核销 Google Play 订阅时的归属解耦缺陷：为什么拦截 POST /v1/receipts 里的 fetch_token（或从 library.db 含 WAL 日志中提取）就能把订阅挂到任意目标 account_id 头下，以及如何用 setObfuscatedAccountId 彻底堵住缺口。"
 date: 2026-07-17T16:00:00+08:00
+lastmod: 2026-11-30T01:40:00+08:00
 draft: false
 categories: ["安全研究", "支付安全"]
 tags: ["ChatGPT", "Google Play", "RevenueCat", "订阅转移", "Android 安全", "SQLite"]
@@ -129,7 +130,7 @@ adb shell "su -c 'sqlite3 /data/data/com.android.vending/databases/library.db \
 
 第一步在客户端拉起支付框那一刻：当 ChatGPT App 构建 `BillingFlowParams.Builder` 准备调 Google Play 收银台时，显式调一句官方 API `setObfuscatedAccountId(sha256_hex(current_openai_account_id))`（在 iOS 端 StoreKit 2 里对应的姐妹字段叫 `appAccountToken`）。谷歌服务器会把这串混淆后的站内账号哈希死死刻在这笔订单和对应的 `purchaseToken` 档案里，后续不管谁用 MITM 还是 Root 去掏本地数据库，都改不动谷歌云端存着的这个值。
 
-第二步在 RevenueCat 或业务后端核销那一刻：当有人拿着一枚未确认的 `fetch_token` 调 `POST /v1/receipts` 请求绑到某个 `app_user_id` 头上（尤其是挂着 `is_restore: true` 旗号的首次跨号认领）时，后端从 Google Play Developer API（`purchases.subscriptionsv2.get`）读回订单对象里的 `externalAccountIdentifiers.obfuscatedAccountId` 字段，当场跟当前请求里的 `sha256_hex(app_user_id)` 比一下等不等。两边哈希一旦对不上，说明买这张票的根本不是眼前这个账号，直接拒掉 `Acknowledge` 并拦截开权。
+第二步在 RevenueCat 或业务后端核销那一刻：当有人拿着一枚未确认的 `fetch_token` 调 `POST /v1/receipts` 请求绑到某个 `app_user_id` 头上（尤其是挂着 `is_restore: true` 旗号的首次跨号认领）时，后端从 Google Play Developer API（`purchases.subscriptionsv2.get`）读回订阅对象里的 `externalAccountIdentifiers.obfuscatedExternalAccountId` 字段（注意客户端 setter 叫 `setObfuscatedAccountId`，上限 64 字符刚好塞进一串 SHA-256 十六进制串，而服务端返回字段名多了个 `External`），当场跟当前请求里的 `sha256_hex(app_user_id)` 比一下等不等。两边哈希一旦对不上，说明买这张票的根本不是眼前这个账号，直接拒掉 `Acknowledge` 并拦截开权。
 
 第三步再顺手把请求头里原本形同虚设的签名校验（或由自家后端在登录态下签发的一次性预购绑定票据）真正启用起来，别让脱离了真实登录会话的裸脚本光凭一串公开的 `goog_...` 客户端 SDK Key 就能随便往核销接口里灌数据。把这三颗螺丝拧紧，"张三买单、李四领餐"的生意自然就彻底关张了。
 

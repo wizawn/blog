@@ -1,6 +1,7 @@
 ---
 title: "$0.5 开出 ChatGPT Pro 500 的账单是怎么算出来的：复盘 BillingClient 隐藏商品、临期折算与宽限期错位"
 date: 2026-11-29T22:30:00+08:00
+lastmod: 2026-11-30T01:40:00+08:00
 description: "复盘 $0.5 开出 $500 ChatGPT Pro 500 的订阅链路：从 BillingClient 拉出未停用隐藏档位、卡临期最后 44 分钟按比例补差价，到后端误信谷歌 30 天宽限期顺延时间的错位。"
 categories: ["安全研究", "支付安全"]
 tags: ["ChatGPT", "ChatGPT Pro 500", "Google Play", "BillingClient", "RevenueCat", "prorationMode", "订阅安全"]
@@ -220,7 +221,7 @@ GET https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com
 
 第二个加第三个坑连在一块儿：千万别硬编码 `"USD"` 浮点数，更不能不分青红皂白对所有国家一刀切执行 `total - tax`！在美加地区（`US` / `CA`），Play Console 的目录挂牌价 `recurringPrice`（如 `$500`）是税前价，含税州用户实付 `total = $540`、`tax = $40`，这时候确实得算 `total - tax` 才能跟 `$500` 对齐；可到了欧盟（比如德国 19% VAT）、英国（20% VAT）或日本（10% 消费税）等税内价地区，商店目录价 `recurringPrice`（如 `€500`）本身就是含税总价！一位正价付了 `total = €500.00` 的德国老订户，订单里同样带着内含税字段 `tax = €79.83`，如果你无脑拿 `total - tax` 扣成 `€420.17`（只占 `€500` 的 84%），整个欧洲和英国的正价老用户都会跌破 95% 阈值被当场误杀！
 
-好在谷歌在 `Order` 顶层专门留了一个布尔字段 `orderDetails.taxInclusive` 来标明目录价是否含税：为真时直接拿 `total` 比对同币种的 `recurringPrice`，为假时再拿 `total - tax` 比对。配合纯整数纳单位运算与 `setObfuscatedAccountId` 账号哈希焊死，就能写出零汇率表、零浮点误差且通杀全球税制的准入状态机：
+好在谷歌在 `Order` 顶层专门留了一个布尔字段 `orderDetails.taxInclusive` 来标明目录价是否含税：为真时直接拿 `total` 比对同币种的 `recurringPrice`，为假时再拿 `total - tax` 比对。再配合客户端下单调 `setObfuscatedAccountId` 写入 64 位 SHA-256 账号哈希（恰好卡满谷歌该参数 `64` 字符的硬上限且不含明文隐私；注意服务端 `SubscriptionPurchaseV2` 读回时的字段名多了个词，叫 `externalAccountIdentifiers.obfuscatedExternalAccountId`，别顺手写成客户端那个短名字），就能写出零汇率表、零浮点误差且通杀全球税制的准入状态机：
 
 ```python
 import hashlib
@@ -239,10 +240,10 @@ def evaluate_play_pro500_entitlement(
     current_account_id: str,
     prior_full_cycle_settled: bool = False,
 ) -> dict:
-    # 1. 核对 obfuscatedAccountId，阻断拦截 /v1/receipts 跨号转移凭据
+    # 1. 核对 obfuscatedExternalAccountId（客户端 setObfuscatedAccountId 写入的 64 位 SHA-256）
     expected_hash = hashlib.sha256(current_account_id.encode("utf-8")).hexdigest()
     ext_ids = sub_v2.get("externalAccountIdentifiers") or {}
-    if ext_ids.get("obfuscatedAccountId") != expected_hash:
+    if ext_ids.get("obfuscatedExternalAccountId") != expected_hash:
         return {"grant": False, "reason": "account_id_mismatch"}
 
     state = sub_v2.get("subscriptionState", "")
@@ -250,11 +251,16 @@ def evaluate_play_pro500_entitlement(
     if not line_items:
         return {"grant": False, "reason": "empty_line_items"}
 
+    target_product_id = line_items[0].get("productId", "")
     recurring_price = (line_items[0].get("autoRenewingPlan") or {}).get("recurringPrice") or {}
     recurring_nanos = money_to_nanos(recurring_price)
     order_items = latest_order.get("lineItems") or [{}]
-    order_total = order_items[0].get("total") or {}
-    order_tax = order_items[0].get("tax") or {}
+    matched_order_item = next(
+        (it for it in order_items if it.get("productId") == target_product_id),
+        order_items[0],
+    )
+    order_total = matched_order_item.get("total") or {}
+    order_tax = matched_order_item.get("tax") or {}
 
     if recurring_nanos <= 0 or order_total.get("currencyCode") != recurring_price.get("currencyCode"):
         return {"grant": False, "reason": "invalid_or_mismatched_currency"}

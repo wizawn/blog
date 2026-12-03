@@ -1,8 +1,8 @@
 ---
 title: "Google Play Billing 多行订阅与 KEEP_EXISTING 踩坑复盘：从 BillingClient 枚举错位看 Google AI Ultra 状态机"
 date: 2026-12-04T01:30:00+08:00
-lastmod: 2026-12-04T04:05:00+08:00
-description: "复盘 Google Play Billing 多行订阅与 KEEP_EXISTING 状态机：厘清 BillingClient 8.1+ 枚举 4/5/6 位移、两级互斥、WAL 掏库与多跳洗记录，附跨平台防御审计工具。"
+lastmod: 2026-12-04T04:16:00+08:00
+description: "复盘 Google Play Billing 多行订阅与 KEEP_EXISTING 状态机：厘清 BillingClient 8.1+ 枚举 4/5/6 位移、两级互斥、WAL 掏库与多跳洗记录，附服务端全量对账实现。"
 categories: ["安全研究", "支付安全"]
 tags: ["Google Play", "BillingClient", "Google One", "Google AI Ultra", "多行订阅", "Frida", "订阅安全"]
 draft: false
@@ -19,7 +19,7 @@ weight: 10
 
 把这份样本的说明文档、源码和早晚两个打包版本逐行过了一遍，底层的三阶段状态机确实值得拆透，但里面的版本归属、枚举常量表和工程实现也埋了一地暗雷：把 `8.1.0` 就有的接口算到 `9.1.0` 头上，把新旧两套 `ReplacementMode` 的整数 `4` 和 `5` 抄反（按错表传参会当场扣穿 `$199.99` 全款），漏拷 SQLite 的 `-wal` 日志却怪本地缓存有延迟，甚至在第三阶段落盘状态时留了个必崩的 `KeyError`。
 
-这篇笔记把整套多行订阅协议的真实版本脉络、枚举位移、两级参数互斥、代码静态审计坑点、跨篇演进对照以及服务端 `lineItems[]` 多跳对账逻辑从头顺一遍，文末顺手附上一套纯标准库编写的跨平台防御性审计工具（Windows / macOS / Linux 离线直接跑）。
+这篇笔记把整套多行订阅协议的真实版本脉络、枚举位移、两级参数互斥、代码静态审计坑点、跨篇演进对照以及服务端 `lineItems[]` 多跳对账逻辑从头顺一遍。
 
 ## 0x00 先把 BillingClient 的版本演进账算准
 
@@ -296,7 +296,7 @@ GET https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{pa
 
 第六，过期检查放在宽限期分支之前，且 `deferredItemRemoval` 用 `is not None` 判断（避开反序列化出显式 `null` 的假阳性）。
 
-把这些规则收口后的核心参考实现如下（可直接运行，也已完整集成进文末工具的 `auditor_core/sub_auditor.py`）：
+把这些规则收口后的核心参考实现如下（纯 Python 3.9+ 标准库，零外部依赖）：
 
 ```python
 from __future__ import annotations
@@ -568,56 +568,6 @@ def audit_multiline_subscription_v2(
 
 把这套多跳回溯与批量账单核对立在核销入口之后，哪怕客户端多走一跳 `KEEP_EXISTING` 把最新账本上的 `itemReplacement` 洗空或刷成自我继承，只要顺着 `linkedPurchaseToken` 查回阶段二快照（或者直接看 `GPA.3392-0000-0000-00002` 的实收净额 `$0`），未付足额又不在 `(productId, offerId)` 试用白名单里的 `g1.ai.pro` 当场就会落进 `rejected_products` 触发熔断；而真正付过全款后主动关掉自动续费的用户，或是老老实实付完下一个 `$199.99` 续费周期的订户，都不会被误杀。
 
-## 0x06 配套防御审计工具下载与使用（Windows / macOS / Linux）
-
-为了方便开发与安全同学把文里提到的状态机对账、枚举排查、源码静态扫描、离线 `library.db` WAL 检查和 ZIP 归档脱敏直接落地到日常排查或 CI 流水线里，我用纯 Python 标准库（`Python 3.9+`，零第三方依赖，无需 `pip install`）打包了一套纯防御性命令行工具（不含任何 Frida 注入、ADB 拉库或利用脚本）：
-
-- 下载地址：[下载 Play Billing 多行订阅防御审计工具 v2.0.0（ZIP，66,743 B）](play-billing-multiline-auditor.zip)
-- SHA-256：`22bd9232082cb120459104928786b5ebd11c6083e97f4e8f88ec0c93df3e3210`
-
-打包时顺手把跨平台最容易翻车的细节都兜住了：`run_windows.bat` 采用标准 CRLF 换行、`chcp 65001` 切 UTF-8、用实际版本探针跳过 Windows 微软商店的 `0` 字节 `python3.exe` 占位符，双击无参自动弹出中文交互菜单；`load_json_file` 兼容 Windows PowerShell 默认写入的 UTF-8 BOM；`inspect-db` 遇到非空 `-wal` 时用 `shutil.copyfile` 复制到私有临时目录回放（不拷贝只读属性，避开 Windows `WinError 5`）并在退出前显式关闭 SQLite 连接（避开 Windows `WinError 32`），绝不改动原库文件且默认脱敏邮箱和 `purchaseToken`；ZIP 自身已通过自带的 `check-zip --strict-warnings` 核验（`28` 个文件、`0` 告警）。
-
-macOS / Linux 解压后在终端运行：
-
-```bash
-cd play-billing-multiline-auditor
-chmod +x run_macos_linux.sh
-
-# 跑一遍内置 6 场景演示（Stage 1/2/3 多跳洗记录、EU VAT、宽限期、主动退订）
-./run_macos_linux.sh demo
-
-# 速查 4/5/6 枚举位移与 RTDN 1..22 事件表
-./run_macos_linux.sh enum-diff --with-rtdn
-./run_macos_linux.sh enum-diff 4 --fail-on-collision
-
-# 审计三阶段多跳链路 + orders:batchGet 快照（支持 --json 与 --out 原子落盘）
-./run_macos_linux.sh audit-sub \
-  --sub samples/stage3_sub_v2.json \
-  --orders samples/orders_batch.json \
-  --chain samples/stage1_sub_v2.json \
-  --chain samples/stage2_sub_v2.json \
-  --policy samples/policy_example.json \
-  --now 2026-12-10T12:00:00Z
-
-# 静态扫描 Java/Kotlin/JS/Python 源码里的 4/5/6 裸整数、两级互斥与 WAL 漏拷
-./run_macos_linux.sh scan-code samples/sample_risky_billing.java
-
-# 离线只读检查本地 library.db 备份（自动提示缺失 -wal，默认脱敏）
-./run_macos_linux.sh inspect-db /path/to/local_backup/library.db
-
-# 发包前自查 ZIP 是否漏 UTF-8 标志位或误塞 .db / _env.local / 私钥
-./run_macos_linux.sh check-zip /path/to/archive.zip --strict-warnings
-
-# 解码 Pub/Sub RTDN 通知并生成去重分片（<=1000）的 orders:batchGet URL
-./run_macos_linux.sh decode-rtdn --file samples/rtdn_items_changed.json --redact
-./run_macos_linux.sh plan-batch --package com.example.subscriptions --from-sub samples/stage3_sub_v2.json
-
-# 运行内置 42 项离线单元测试
-./run_macos_linux.sh selftest
-```
-
-Windows 直接双击 `run_windows.bat` 进交互菜单，或在 `cmd` / PowerShell 中把 `./run_macos_linux.sh` 换成 `run_windows.bat`（或 `.\run_windows.ps1`）即可，参数完全一致。退出码统一约定为 `0`（通过）、`1`（参数或文件错误）、`2`（审计拒绝或命中高危规则）、`3`（存在告警），可以直接接进 CI 门禁。
-
 ---
 
-*本文灵感源于公开技术讨论与社区研究样本，所涉协议枚举、账本结构与工具内置样例均基于官方开发者文档手工构造并已脱敏，仅作移动内购协议思路学习与服务端防御参考，不提供任何利用工具，也不建议对相关漏洞进行实际利用。*
+*本文灵感源于公开技术讨论与社区研究样本，所涉协议枚举与账本结构均基于官方开发者文档整理并已脱敏，仅作移动内购协议思路学习与服务端防御参考，不提供任何工具下载，也不建议对相关漏洞进行实际利用。*
